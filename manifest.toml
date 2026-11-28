@@ -1,0 +1,28 @@
+# BLE Explorer (M8): scanner, GATT browser, advertiser (extended, periodic,
+# beacons, a demo GATT server), HID tester and btsnoop capture. Built-in.
+id          = "com.tab5os.bleexplorer"
+name        = "BLE Explorer"
+version     = "1.0.0"
+entry       = "main.lua"
+memory_mb   = 2
+permissions = ["system", "ble", "ble.peripheral", "ble.hid", "ble.hci", "power.lock"]
+
+[[commands]]
+id    = "selfcheck"
+title = "Self-check"
+
+[[commands]]
+id    = "demo_on"
+title = "Start the demo GATT server"
+
+[[commands]]
+id    = "demo_off"
+title = "Stop the demo GATT server"
+
+[[commands]]
+id    = "ext_on"
+title = "Start an extended advertisement"
+
+[[commands]]
+id    = "ext_off"
+title = "Stop the extended advertisement"
