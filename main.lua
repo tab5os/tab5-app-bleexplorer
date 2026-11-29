@@ -54,7 +54,12 @@ local function hold(on)
   elseif not on and lock then power.unlock(lock) lock = nil end
 end
 
+local page_timer
+local scan_filter = ""
+local filtered_results = {}
+
 local function rebuild(build)
+  if page_timer then timer.cancel(page_timer); page_timer = nil end
   if detail then detail:delete() end
   detail = split.right:column{ grow = 1 }
   build(detail)
@@ -67,11 +72,16 @@ local pages = {}
 
 local function scan_items()
   local items = {}
+  filtered_results = {}
+  local q = scan_filter:lower()
   for _, r in ipairs(results) do
     local kind = r.legacy and "legacy" or ("ext " .. r.phy .. (r.secondary_phy and ("/" .. r.secondary_phy) or ""))
     local name = r.name or (r.fields.ibeacon and "iBeacon") or (r.fields.eddystone and ("Eddystone " .. r.fields.eddystone.type)) or ""
-    items[#items + 1] = string.format("%s  %s\t%d dBm · %s%s · %d B", name ~= "" and name or "(no name)", r.addr,
-      r.rssi, kind, r.connectable and " · conn" or "", #r.data)
+    if q == "" or name:lower():find(q, 1, true) or r.addr:lower():find(q, 1, true) then
+      filtered_results[#filtered_results + 1] = r
+      items[#items + 1] = string.format("%s  %s\t%d dBm · %s%s · %d B", name ~= "" and name or "(no name)", r.addr,
+        r.rssi, kind, r.connectable and " · conn" or "", #r.data)
+    end
   end
   return items
 end
@@ -81,8 +91,13 @@ function pages.scanner(col)
   col:label{ "Scanner", style = "title" }
   col:label{ string.format("Bluetooth %s · controller: %s advertising sets, %s · max advertising data %d B",
     st.mode, tostring(st.adv_sets), st.phy_coded and "coded PHY" or "no coded PHY", st.max_adv_len or 0), style = "dim", wrap = true }
-  local list = col:list{ grow = 1, items = scan_items(), on_activate = function(_, i)
-    local r = results[i]
+  local list
+  col:field{ placeholder = "Filter by name or address", text = scan_filter, on_change = function(_, t)
+    scan_filter = t or ""
+    if list then list:set_items(scan_items()) end
+  end, on_submit = function() if list then list:focus() end end }
+  list = col:list{ grow = 1, items = scan_items(), on_activate = function(_, i)
+    local r = filtered_results[i]
     if r then pages.connect(r) end
   end }
   local function scan(phy)
@@ -372,7 +387,7 @@ function pages.hid(col)
       if not ok then s.status = "Failed: " .. tostring(err) end
       refresh()
     end }:focus()
-  timer.every(1000, function() if page == 4 then refresh() end end)
+  page_timer = timer.every(1000, function() if page == 4 then refresh() end end)
 end
 
 -- ---- Capture -------------------------------------------------------------------------------------
@@ -403,6 +418,7 @@ function pages.capture(col)
       end
       refresh()
     end }:focus()
+    page_timer = timer.every(1000, function() if page == 5 then refresh() end end)
   end
 end
 
