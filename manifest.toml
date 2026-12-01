@@ -3,9 +3,10 @@
 id          = "com.tab5os.bleexplorer"
 name        = "BLE Explorer"
 version     = "1.0.0"
+api         = 2                       # uses API level 2 (on_resize, file handlers, list empty text)
 entry       = "main.lua"
 memory_mb   = 2
-permissions = ["system", "ble", "ble.peripheral", "ble.hid", "ble.hci", "power.lock"]
+permissions = ["system", "files", "ble", "ble.peripheral", "ble.hid", "ble.hci", "power.lock"]
 
 [[commands]]
 id    = "selfcheck"

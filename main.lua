@@ -1,30 +1,40 @@
--- BLE Explorer (M8). Pages on the left, the page on the right:
---   Scanner    Ctrl+R scans (5 s, extended and legacy); Enter connects to the advertiser
---   Device     the connected device's GATT tree; Enter reads, W writes (hex or text), N subscribes
+-- BLE Explorer (M8). Pages on the left (Ctrl+1..5), the page on the right:
+--   Scanner    Ctrl+R scans live for 10 s (Ctrl+L: 1M + coded PHY); Enter connects
+--              to a connectable advertiser, or shows a non-connectable one's data
+--   Device     the connected device's GATT tree; Enter reads, W writes the field's
+--              value (hex or text), N subscribes / unsubscribes, Ctrl+D disconnects
 --   Advertise  extended / legacy / periodic / iBeacon / Eddystone-URL, and a demo GATT server
 --   HID        the Tab5 as a keyboard + mouse: type a test line, move the pointer, media keys
---   Capture    btsnoop capture of every HCI frame to the SD card (developer mode)
+--   Capture    btsnoop capture of every HCI frame (developer mode); Ctrl+O shows it in Files
+-- A narrow window (split pane, overlay) hides the page list: the pane shows the
+-- list of pages, Enter opens one, Esc goes back.
 local ui       = require "tb.ui"
 local ble      = require "tb.ble"
 local timer    = require "tb.timer"
 local settings = require "tb.settings"
 local power    = require "tb.power"
+local fs       = require "tb.fs"
+local apps     = require "tb.apps"
 
 local PAGES = { "Scanner", "Device", "Advertise", "HID", "Capture" }
 local DEMO_SVC = "5ab50001-7ab5-4e0b-9c1e-1a2b3c4d5e6f"
 local DEMO_RW  = "5ab50002-7ab5-4e0b-9c1e-1a2b3c4d5e6f"
 local DEMO_CNT = "5ab50003-7ab5-4e0b-9c1e-1a2b3c4d5e6f"
 local DEMO_UP  = "5ab50004-7ab5-4e0b-9c1e-1a2b3c4d5e6f"
+local COMPACT_PX = 720
 
-local s = ui.state{ status = "", pages = {} }
+local s = ui.state{ status = "" }
 local win, split, detail
 local page = 1
-local results = {}          -- last scan
+local compact, at_home = false, false
+local win_w = 1280
 local conn, tree, rows = nil, nil, {}
+local peer = nil              -- the advertiser we connected to (name, addr)
 local demo = { srv = nil, adv = nil, count = 0, timer = nil, writes = 0, last = "" }
 local adv = { ext = nil, other = nil, kind = "" }
 local hid
 local lock
+local capture_path            -- app path of the last btsnoop file
 
 local function hexs(b)
   return (b:gsub(".", function(c) return string.format("%02x", c:byte()) end))
@@ -35,16 +45,20 @@ local function printable(b)
   return nil
 end
 
+local function status(text)
+  if s.status ~= text then s.status = text end
+end
+
 local function ensure_on()
   local st = ble.status()
   if st.mode == "on" then return true end
-  s.status = "Turning Bluetooth on..."
+  status("Turning Bluetooth on…")
   local ok, err = ble.enable(true)
   for _ = 1, 30 do
     if ble.status().mode == "on" then break end
     timer.sleep(100)
   end
-  s.status = ""
+  status("")
   if ble.status().mode ~= "on" then return nil, err or "Bluetooth didn't start" end
   return true
 end
@@ -54,153 +68,373 @@ local function hold(on)
   elseif not on and lock then power.unlock(lock) lock = nil end
 end
 
-local page_timer
-local scan_filter = ""
-local filtered_results = {}
+local function size(n)
+  if n >= 1048576 then return string.format("%.1f MB", n / 1048576) end
+  if n >= 1024 then return string.format("%.1f KB", n / 1024) end
+  return n .. " B"
+end
+
+-- Names for the UUIDs a GATT tree always shows.
+local UUID_NAMES = {
+  ["1800"] = "Generic Access", ["1801"] = "Generic Attribute", ["180a"] = "Device Information",
+  ["180f"] = "Battery", ["1812"] = "Human Interface Device", ["180d"] = "Heart Rate",
+  ["2a00"] = "Device Name", ["2a01"] = "Appearance", ["2a04"] = "Connection Parameters",
+  ["2a05"] = "Service Changed", ["2a19"] = "Battery Level", ["2a24"] = "Model Number",
+  ["2a25"] = "Serial Number", ["2a26"] = "Firmware Revision", ["2a29"] = "Manufacturer Name",
+  ["2a37"] = "Heart Rate Measurement", ["2a4d"] = "Report",
+  ["6e400001-b5a3-f393-e0a9-e50e24dcca9e"] = "Nordic UART",
+  [DEMO_SVC] = "Tab5 demo", [DEMO_RW] = "Read/write", [DEMO_CNT] = "Counter", [DEMO_UP] = "Reads",
+}
+local function short_uuid(u)
+  u = u:lower()
+  return #u > 8 and (u:sub(1, 8) .. "…") or u
+end
+local function uuid_name(u) return UUID_NAMES[u:lower()] end
+
+local show_home, show        -- forward: the window section below
+
+-- Rebuild the right pane: page content, then the status line.
+local tick                    -- the page's refresh timer (cancelled on suspend)
+local tick_fn
+local function set_tick(ms, fn)
+  if tick then timer.cancel(tick) tick = nil end
+  tick_fn = fn and { ms, fn } or nil
+  if fn then tick = timer.every(ms, fn) end
+end
 
 local function rebuild(build)
-  if page_timer then timer.cancel(page_timer); page_timer = nil end
+  set_tick(nil)
   if detail then detail:delete() end
   detail = split.right:column{ grow = 1 }
+  if compact then
+    detail:row{}:button{ "All pages", hint = "Esc", on_press = function() show_home() end }
+  end
   build(detail)
-  detail:label{ s.bind.status, style = "small", wrap = true }
+  detail:label{ s.bind.status, style = "small" }
 end
 
 local pages = {}
 
 -- ---- Scanner -------------------------------------------------------------------------------
+-- A live scan (ble.watch): adverts update a table by address; the list is
+-- redrawn at most 4 times a second, and only when its text changed. Order stays
+-- as found while scanning (the cursor doesn't jump), by signal once it ends.
+
+local scan = { on = false, phy = "1m", by = {}, order = {}, dirty = false, timer = nil, done = false }
+local scan_filter = ""
+local shown = {}              -- the advertisers behind the list's rows
+local last_items = ""
+local scan_list, scan_btn     -- the Scanner page's list and Scan button, while shown
+
+local function scan_label()
+  if scan_btn and not scan_btn._dead then scan_btn:set_text(scan.on and "Stop" or "Scan") end
+end
+
+local function kind_of(r)
+  if r.legacy then return "legacy" end
+  return "ext " .. r.phy .. (r.secondary_phy and ("/" .. r.secondary_phy) or "")
+end
+
+local function name_of(r)
+  return r.name or (r.fields.ibeacon and "iBeacon") or (r.fields.eddystone and ("Eddystone " .. r.fields.eddystone.type))
+end
+
+local scan_empty = ""
 
 local function scan_items()
   local items = {}
-  filtered_results = {}
+  shown = {}
   local q = scan_filter:lower()
-  for _, r in ipairs(results) do
-    local kind = r.legacy and "legacy" or ("ext " .. r.phy .. (r.secondary_phy and ("/" .. r.secondary_phy) or ""))
-    local name = r.name or (r.fields.ibeacon and "iBeacon") or (r.fields.eddystone and ("Eddystone " .. r.fields.eddystone.type)) or ""
-    if q == "" or name:lower():find(q, 1, true) or r.addr:lower():find(q, 1, true) then
-      filtered_results[#filtered_results + 1] = r
-      items[#items + 1] = string.format("%s  %s\t%d dBm · %s%s · %d B", name ~= "" and name or "(no name)", r.addr,
-        r.rssi, kind, r.connectable and " · conn" or "", #r.data)
+  for _, r in ipairs(scan.order) do
+    local name = name_of(r)
+    if q == "" or (name or ""):lower():find(q, 1, true) or r.addr:lower():find(q, 1, true) then
+      shown[#shown + 1] = r
+      local label = name or r.addr
+      if name and win_w >= 1000 then label = name .. "  ·  " .. r.addr end
+      items[#items + 1] = string.format("%s\t%d dBm · %s%s", label, r.rssi, kind_of(r),
+        compact and "" or (r.connectable and " · conn" or ""))
     end
   end
+  -- No rows: the list's empty-state text says why (not a fake, selectable row).
+  if q ~= "" and #scan.order > 0 then scan_empty = "Nothing matches \"" .. scan_filter .. "\""
+  elseif scan.on then scan_empty = "No devices found yet — scanning…"
+  elseif scan.done then scan_empty = "No advertisers found. Ctrl+R scans again."
+  else scan_empty = "No scan yet. Press Ctrl+R to scan." end
   return items
 end
 
+local function scan_status()
+  local ext = 0
+  for _, r in ipairs(scan.order) do if not r.legacy then ext = ext + 1 end end
+  local n = #scan.order
+  if scan.on and n == 0 then return "Scanning…" end
+  return string.format("%s%d found (%d extended)%s", scan.on and "Scanning… " or "", n, ext,
+                       (scan.on or compact) and "" or " · Enter connects")
+end
+
+local function flush()
+  if not scan_list or scan_list._dead then return end
+  local items = scan_items()
+  local key = table.concat(items, "\n")
+  if key ~= last_items then
+    last_items = key
+    scan_list:set_items(items)
+  end
+  if scan_empty ~= scan_list._empty then scan_list._empty = scan_empty; scan_list:set_empty(scan_empty) end
+  if page == 1 and (scan.on or scan.done) then status(scan_status()) end
+end
+
+local function stop_scan(quiet)
+  if scan.timer then timer.cancel(scan.timer) scan.timer = nil end
+  if not scan.on then return end
+  scan.on = false
+  pcall(ble.unwatch)
+  if not quiet then scan.done = true end
+  scan_label()
+end
+
+local function scan_ended()
+  stop_scan()
+  table.sort(scan.order, function(a, b) return a.rssi > b.rssi end)
+  local sel = scan_list and not scan_list._dead and shown[scan_list:selected() or 0]
+  flush()
+  if sel then
+    for i, r in ipairs(shown) do if r == sel then scan_list:select(i) break end end
+  end
+end
+
+local function start_scan(phy)
+  if scan.on then stop_scan() status(scan_status()) return end
+  if conn then status("Disconnect first (Ctrl+D): the radio can't scan while connected") return end
+  local ok, err = ensure_on()
+  if not ok then status("Bluetooth: " .. tostring(err)) return end
+  scan.by, scan.order, scan.done, scan.phy = {}, {}, false, phy or "1m"
+  local w, e = ble.watch({ ms = 10000, phy = scan.phy, every = 500 }, function(a)
+    if a == nil then scan_ended() return end
+    local old = scan.by[a.addr]
+    if old then
+      a.name = a.name or old.name                -- the name may come in the scan response only
+      for k, v in pairs(a) do old[k] = v end
+    else
+      scan.by[a.addr] = a
+      scan.order[#scan.order + 1] = a
+    end
+    scan.dirty = true
+  end)
+  if not w then status("Scan failed: " .. tostring(e)) return end
+  scan.on = true
+  scan_label()
+  scan.timer = timer.every(250, function()
+    if scan.dirty then scan.dirty = false flush() end
+  end)
+  flush()
+end
+
+local function adv_details(r)
+  local f = r.fields or {}
+  local lines = {
+    string.format("%s · %d dBm%s", r.addr, r.rssi, r.tx_power and string.format(" · TX %d dBm", r.tx_power) or ""),
+    string.format("%s · %s%s%s", r.legacy and "Legacy" or ("Extended, " .. kind_of(r):sub(5)),
+      r.connectable and "connectable" or "not connectable", r.scannable and " · scannable" or "",
+      r.periodic_interval_ms and string.format(" · periodic %.1f ms", r.periodic_interval_ms) or ""),
+  }
+  if f.ibeacon then
+    lines[#lines + 1] = string.format("iBeacon %s · major %d · minor %d", f.ibeacon.uuid, f.ibeacon.major, f.ibeacon.minor)
+  end
+  if f.eddystone and f.eddystone.url then lines[#lines + 1] = "Eddystone URL " .. f.eddystone.url end
+  local d = r.data or ""
+  lines[#lines + 1] = string.format("Data (%d B): %s%s", #d, hexs(d:sub(1, 48)), #d > 48 and "…" or "")
+  ui.dialog(name_of(r) or "Advertiser", table.concat(lines, "\n"), { "OK" })
+end
+
 function pages.scanner(col)
-  local st = ble.status()
   col:label{ "Scanner", style = "title" }
-  col:label{ string.format("Bluetooth %s · controller: %s advertising sets, %s · max advertising data %d B",
-    st.mode, tostring(st.adv_sets), st.phy_coded and "coded PHY" or "no coded PHY", st.max_adv_len or 0), style = "dim", wrap = true }
-  local list
+  if not compact then
+    local st = ble.status()
+    col:label{ string.format("Bluetooth %s · %s advertising sets · %s · %d B max data", st.mode,
+      tostring(st.adv_sets or "?"), st.phy_coded and "coded PHY" or "no coded PHY", st.max_adv_len or 0),
+      style = "dim", wrap = true }
+  end
   col:field{ placeholder = "Filter by name or address", text = scan_filter, on_change = function(_, t)
     scan_filter = t or ""
-    if list then list:set_items(scan_items()) end
-  end, on_submit = function() if list then list:focus() end end }
-  list = col:list{ grow = 1, items = scan_items(), on_activate = function(_, i)
-    local r = filtered_results[i]
-    if r then pages.connect(r) end
+    flush()
+  end, on_submit = function() if scan_list then scan_list:focus() end end }
+  last_items = ""
+  local first = scan_items()
+  scan_list = col:list{ grow = 1, items = first, empty = scan_empty, on_activate = function(_, i)
+    local r = shown[i]
+    if not r then return end
+    if r.connectable then pages.connect(r) else adv_details(r) end
   end }
-  local function scan(phy)
-    local ok, err = ensure_on()
-    if not ok then s.status = "Bluetooth: " .. tostring(err) return end
-    s.status = "Scanning 5 s" .. (phy == "both" and " (1M + coded)" or "") .. "..."
-    local r, e = ble.scan{ ms = 5000, phy = phy }
-    if not r then s.status = "Scan failed: " .. tostring(e) return end
-    results = r
-    local ext = 0
-    for _, x in ipairs(r) do if not x.legacy then ext = ext + 1 end end
-    s.status = string.format("%d advertisers (%d extended). Enter connects.", #r, ext)
-    list:set_items(scan_items())
-  end
-  col:row{
-    ui.button{ "Scan", key = "Ctrl+R", hint = "Ctrl+R", on_press = function() scan("1m") end },
-    ui.button{ "Scan 1M + coded", on_press = function() scan("both") end },
-  }
-  list:focus()
+  scan_list._empty = scan_empty
+  last_items = table.concat(first, "\n")
+  local row = col:row{}
+  scan_btn = row:button{ scan.on and "Stop" or "Scan", hint = "Ctrl+R", on_press = function() start_scan("1m") end }
+  row:button{ "Long range scan", hint = "Ctrl+L", on_press = function() start_scan("both") end }
+  if scan.on or scan.done then status(scan_status()) end
+  scan_list:focus()
+  col.primary = scan_list
 end
 
 -- ---- Device (GATT browser) -------------------------------------------------------------------
+
+local dev = {}                -- the Device page's widgets, while it is shown
+
+local function value_text(v)
+  if not v then return "" end
+  if #v == 1 then return string.format("%d (0x%02x)", v:byte(), v:byte()) end
+  local p = printable(v)
+  if p then return "\"" .. (#p > 24 and p:sub(1, 24) .. "…" or p) .. "\"" end
+  return #v > 12 and (hexs(v:sub(1, 12)) .. "…") or hexs(v)
+end
 
 local function tree_items()
   rows = {}
   local items = {}
   for _, sv in ipairs(tree or {}) do
     rows[#rows + 1] = { svc = sv }
-    items[#items + 1] = "Service " .. sv.uuid .. "\t" .. sv.start .. "-" .. sv.stop
+    items[#items + 1] = (uuid_name(sv.uuid) or "Service") .. "\t" .. short_uuid(sv.uuid) ..
+                        (compact and "" or string.format(" · %d–%d", sv.start, sv.stop))
     for _, c in ipairs(sv.chars or {}) do
       rows[#rows + 1] = { chr = c }
-      local v = c.value and ("= " .. (printable(c.value) or hexs(c.value))) or ""
-      items[#items + 1] = "    " .. c.uuid .. "  " .. v .. "\t" .. c.props_text .. " · " .. c.handle
+      local v = c.value and (" = " .. value_text(c.value)) or ""
+      items[#items + 1] = "    " .. (uuid_name(c.uuid) or short_uuid(c.uuid)) .. v .. "\t" ..
+                          (c.subscribed and "subscribed · " or "") .. c.props_text
     end
+  end
+  if #items == 0 then
+    items[1] = conn and "Discovering services…" or "Not connected — pick a device in Scanner"
   end
   return items
 end
 
-function pages.connect(r)
-  page = 2
-  win:find("pages"):select(2)
+local function refresh_tree()
+  if not (dev.list and not dev.list._dead) then return end
+  local sel = dev.list:selected()
+  dev.list:set_items(tree_items())
+  if sel then dev.list:select(sel) end
+end
+
+local function selected_chr()
+  if page ~= 2 or not (dev.list and not dev.list._dead) then return nil end
+  local row = rows[dev.list:selected() or 0]
+  if not (row and row.chr and conn) then
+    status(conn and "Pick a characteristic first" or "Not connected")
+    return nil
+  end
+  return row.chr
+end
+
+local function read_chr()
+  local chr = selected_chr()
+  if not chr then return end
+  local v, err = conn:read(chr)
+  if v then chr.value = v end
+  status(v and string.format("Read %d byte%s from %s", #v, #v == 1 and "" or "s", short_uuid(chr.uuid))
+         or ("Read failed: " .. tostring(err)))
+  refresh_tree()
+end
+
+local function write_chr()
+  local chr = selected_chr()
+  if not chr then return end
+  local text = dev.field and not dev.field._dead and dev.field:text() or ""
+  if text == "" then
+    status("Type a value (hex like 01ff, or text), then W")
+    if dev.field then dev.field:focus() end
+    return
+  end
+  local data = text
+  if text:match("^%x+$") and #text % 2 == 0 then
+    data = text:gsub("%x%x", function(h) return string.char(tonumber(h, 16)) end)
+  end
+  local ok, err = conn:write(chr, data)
+  status(ok and string.format("Wrote %d byte%s to %s", #data, #data == 1 and "" or "s", short_uuid(chr.uuid))
+         or ("Write failed: " .. tostring(err)))
+end
+
+local notify_timer, notify_dirty
+local function toggle_sub()
+  local chr = selected_chr()
+  if not chr then return end
+  if chr.subscribed then
+    conn:unsubscribe(chr)
+    chr.subscribed = false
+    status("Unsubscribed from " .. short_uuid(chr.uuid))
+    refresh_tree()
+    return
+  end
+  local ok, err = conn:subscribe(chr, function(d)
+    chr.value = d
+    notify_dirty = chr
+  end)
+  if ok then chr.subscribed = true end
+  status(ok and ("Subscribed to " .. short_uuid(chr.uuid)) or ("Subscribe failed: " .. tostring(err)))
+  refresh_tree()
+  -- Notifications can come fast: show them at most 4 times a second.
+  if ok and not notify_timer then
+    notify_timer = timer.every(250, function()
+      if notify_dirty and page == 2 then
+        status("Notification from " .. short_uuid(notify_dirty.uuid) .. ": " .. value_text(notify_dirty.value))
+        notify_dirty = nil
+        refresh_tree()
+      end
+    end)
+  end
+end
+
+local function disconnect()
+  if notify_timer then timer.cancel(notify_timer) notify_timer = nil end
   if conn then conn:close() conn = nil end
   tree = nil
-  s.status = "Connecting to " .. r.addr .. "..."
+  if page == 2 then rebuild(pages.device) end
+  status("Disconnected")
+end
+
+function pages.connect(r)
+  stop_scan(true)
+  page = 2
+  peer = { addr = r.addr, name = name_of(r) }
+  if not compact then win:find("pages"):select(2) end
+  at_home = false
+  if conn then conn:close() conn = nil end
+  tree = nil
   rebuild(pages.device)
+  status("Connecting to " .. (peer.name or r.addr) .. "…")
   local c, err = ble.connect(r.addr, { timeout = 8000, on_disconnect = function(_, reason)
-    s.status = "Disconnected (" .. tostring(reason) .. ")"
+    status("Disconnected (reason " .. tostring(reason) .. ")")
     conn = nil
+    if notify_timer then timer.cancel(notify_timer) notify_timer = nil end
   end })
-  if not c then s.status = "Couldn't connect: " .. tostring(err) return end
+  if not c then status("Couldn't connect: " .. tostring(err)) return end
   conn = c
-  s.status = "Connected; discovering..."
+  status("Connected · discovering services…")
   local t, e = c:discover()
-  if not t then s.status = "Discovery failed: " .. tostring(e) return end
+  if not t then status("Discovery failed: " .. tostring(e)) return end
   tree = t
+  if page == 2 then rebuild(pages.device) end
   local info = c:info() or {}
-  s.status = string.format("%d services · MTU %d · %s PHY · %.1f ms", #t, info.mtu or 0, info.tx_phy or "?", info.interval_ms or 0)
-  rebuild(pages.device)
+  status(string.format("%d services · MTU %d · %s PHY · %.1f ms", #t, info.mtu or 0, info.tx_phy or "?",
+                       info.interval_ms or 0))
 end
 
 function pages.device(col)
-  col:label{ conn and ("Device " .. (conn.addr or "")) or "No device: pick one in Scanner", style = "title" }
-  local list
-  list = col:list{ grow = 1, items = tree_items(), on_activate = function(_, i)
-    local row = rows[i]
-    if not (row and row.chr and conn) then return end
-    local v, err = conn:read(row.chr)
-    row.chr.value = v
-    s.status = v and ("Read " .. #v .. " bytes") or ("Read failed: " .. tostring(err))
-    list:set_items(tree_items())
-    list:select(i)
-  end }
-  win:on_key("w", function()
-    local i = list:selected()
-    local row = rows[i or 0]
-    if not (row and row.chr and conn) then return end
-    local r = ui.dialog{ title = "Write " .. row.chr.uuid, body = "Type hex (01ff) or text in the field, then Write.",
-                         buttons = { "Write", "Cancel" } }
-    if r ~= 1 then return end
-    local text = win:find("wval"):text() or ""
-    local data = text:match("^%x+$") and #text % 2 == 0 and text:gsub("%x%x", function(h) return string.char(tonumber(h, 16)) end) or text
-    local ok, err = conn:write(row.chr, data)
-    s.status = ok and ("Wrote " .. #data .. " bytes") or ("Write failed: " .. tostring(err))
-  end)
-  win:on_key("n", function()
-    local row = rows[list:selected() or 0]
-    if not (row and row.chr and conn) then return end
-    local ok, err = conn:subscribe(row.chr, function(d)
-      row.chr.value = d
-      s.status = "Notification " .. (printable(d) or hexs(d))
-    end)
-    s.status = ok and "Subscribed" or ("Subscribe failed: " .. tostring(err))
-  end)
-  col:row{ ui.text{ "Value to write:" }, ui.field{ id = "wval", grow = 1, placeholder = "hex or text (W writes)" } }
-  col:row{
-    ui.button{ "Disconnect", key = "Ctrl+D", hint = "Ctrl+D", on_press = function()
-      if conn then conn:close() conn = nil end
-      tree = nil
-      rebuild(pages.device)
-    end },
-  }
-  col:label{ "Enter reads · W writes · N subscribes", style = "small" }
-  list:focus()
+  col:label{ conn and peer and (peer.name or "Device") or "Device", style = "title" }
+  if conn and peer and peer.name and not compact then col:label{ peer.addr, style = "dim" } end
+  dev.list = col:list{ grow = 1, items = tree_items(), on_activate = function() read_chr() end }
+  dev.field = nil
+  if conn then
+    dev.field = col:field{ placeholder = "Value to write: hex (01ff) or text",
+                           on_submit = function() write_chr() end }
+    -- Narrow: Enter reads and Ctrl+D disconnects; the two others stay on one row.
+    local row = col:row{}
+    if not compact then row:button{ "Read", hint = "Enter", on_press = read_chr } end
+    row:button{ "Write", hint = "W", on_press = write_chr }
+    row:button{ "Subscribe", hint = "N", on_press = toggle_sub }
+    if not compact then row:button{ "Disconnect", hint = "Ctrl+D", on_press = disconnect } end
+  end
+  dev.list:focus()
+  col.primary = dev.list
 end
 
 -- ---- Advertise ---------------------------------------------------------------------------------
@@ -286,32 +520,35 @@ local function ext_on(kind)
   return true
 end
 
+
 function pages.advertise(col)
   col:label{ "Advertise", style = "title" }
   local st = ble.status()
-  col:label{ string.format("The controller has %s advertising sets (%d in use)%s.", tostring(st.adv_sets),
-    st.adv_sets_used or 0, st.needs_c6 and (" · more need C6 firmware " .. st.needs_c6) or ""), style = "dim", wrap = true }
+  col:label{ string.format("%s advertising sets, %d in use%s", tostring(st.adv_sets or "?"), st.adv_sets_used or 0,
+    (st.needs_c6 and not compact) and (" · more need C6 firmware " .. st.needs_c6) or ""), style = "dim", wrap = true }
   local function report(ok, err, what)
-    s.status = ok and (what .. ": advertising") or (what .. ": " .. tostring(err))
+    status(ok and what or (what .. ": " .. tostring(err)))
     rebuild(pages.advertise)
   end
-  col:list{ grow = 1, items = {
-      "Extended (150 B of data, 2M)\t" .. (adv.ext and adv.kind == "ext" and "on" or ""),
-      "Extended, coded PHY (long range)\t" .. (adv.ext and adv.kind == "coded" and "on" or ""),
-      "Periodic advertising\t" .. (adv.ext and adv.kind == "periodic" and "on" or ""),
-      "iBeacon (legacy)\t" .. (adv.other and adv.kind_other == "ibeacon" and "on" or ""),
-      "Eddystone-URL (legacy)\t" .. (adv.other and adv.kind_other == "eddy" and "on" or ""),
+  local function on(b) return b and "on" or "" end
+  local list = col:list{ grow = 1, items = {
+      "Extended (150 B of data, 2M PHY)\t" .. on(adv.ext and adv.kind == "ext"),
+      "Extended, coded PHY (long range)\t" .. on(adv.ext and adv.kind == "coded"),
+      "Periodic advertising\t" .. on(adv.ext and adv.kind == "periodic"),
+      "iBeacon (legacy)\t" .. on(adv.other and adv.kind_other == "ibeacon"),
+      "Eddystone-URL (legacy)\t" .. on(adv.other and adv.kind_other == "eddy"),
       "Demo GATT server \"Tab5 Explorer\"\t" .. (demo.srv and ("on · " .. demo.writes .. " writes") or ""),
       "Stop all",
     }, on_activate = function(_, i)
+      local names = { "Extended", "Coded PHY", "Periodic", "iBeacon", "Eddystone-URL" }
       if i <= 3 then
         local kind = ({ "ext", "coded", "periodic" })[i]
-        if adv.ext and adv.kind == kind then stop_adv("ext") return report(true, nil, "stopped") end
+        if adv.ext and adv.kind == kind then stop_adv("ext") return report(true, nil, names[i] .. " stopped") end
         local ok, err = ext_on(kind)
-        report(ok, err, kind)
+        report(ok, err, names[i] .. (ok and " advertising" or ""))
       elseif i == 4 or i == 5 then
         local k = i == 4 and "ibeacon" or "eddy"
-        if adv.other and adv.kind_other == k then stop_adv("other") return report(true, nil, "stopped") end
+        if adv.other and adv.kind_other == k then stop_adv("other") return report(true, nil, names[i] .. " stopped") end
         stop_adv("other")
         local ok, err = ensure_on()
         local a
@@ -323,36 +560,43 @@ function pages.advertise(col)
           end
         end
         adv.other, adv.kind_other = a, k
-        report(a, err, k)
+        if a then hold(true) end
+        report(a, err, names[i] .. (a and " advertising" or ""))
       elseif i == 6 then
-        if demo.srv then demo_off() return report(true, nil, "demo stopped") end
+        if demo.srv then demo_off() return report(true, nil, "Demo server stopped") end
         local ok, err = demo_on()
-        report(ok, err, "demo server")
+        report(ok, err, ok and "Demo server up, advertising \"Tab5 Explorer\"" or "Demo server")
       else
         stop_adv("ext") stop_adv("other") demo_off()
         hold(false)
-        report(true, nil, "all stopped")
+        report(true, nil, "Everything stopped")
       end
-    end }:focus()
+    end }
+  list:focus()
+  col.primary = list
 end
 
 -- ---- HID tester -------------------------------------------------------------------------------------
 
 function pages.hid(col)
   col:label{ "HID tester", style = "title" }
-  local st = ble.hid and hid and hid:status() or nil
   col:label{ "Pair \"Tab5 Explorer HID\" from the computer, then send test input.", style = "dim", wrap = true }
   local info = col:label{ "", wrap = true }
+  local last
   local function refresh()
-    if not hid then info:set_text("Off") return end
-    local h = hid:status()
-    info:set_text(string.format("%s%s · host %s · reports %d · dropped %d · hosts bonded %d",
-      h.connected and (h.encrypted and "Connected, paired" or "Connected, pairing") or (h.advertising and "Advertising" or "Waiting"),
-      h.boot_protocol and " (boot protocol)" or "", h.peer ~= "" and h.peer or "-", h.reports, h.dropped, h.hosts))
+    local t
+    if not hid then t = "Off — Enter on the first line starts it"
+    else
+      local h = hid:status()
+      t = string.format("%s%s · host %s · %d reports · %d dropped · %d bonded",
+        h.connected and (h.encrypted and "Connected, paired" or "Connected, pairing…") or (h.advertising and "Advertising" or "Waiting"),
+        h.boot_protocol and " (boot protocol)" or "", h.peer ~= "" and h.peer or "none", h.reports, h.dropped, h.hosts)
+    end
+    if t ~= last then last = t info:set_text(t) end
   end
   refresh()
-  col:list{ grow = 1, items = {
-      hid and "Stop" or "Start the HID device",
+  local list = col:list{ grow = 1, items = {
+      hid and "Stop the HID device" or "Start the HID device",
       "Type \"Hello from the Tab5\"",
       "Move the pointer in a square",
       "Click",
@@ -360,16 +604,16 @@ function pages.hid(col)
       "Next host (switch)",
     }, on_activate = function(_, i)
       if i == 1 then
-        if hid then hid:stop() hid = nil hold(false)
+        if hid then hid:stop() hid = nil hold(false) status("HID device stopped")
         else
           local ok, err = ensure_on()
           if ok then hid, err = ble.hid{ name = "Tab5 Explorer HID" } end
-          if not hid then s.status = "HID: " .. tostring(err) else hold(true) end
+          if not hid then status("HID: " .. tostring(err)) else hold(true) status("Advertising as \"Tab5 Explorer HID\"") end
         end
         rebuild(pages.hid)
         return
       end
-      if not hid then s.status = "Start the HID device first" return end
+      if not hid then status("Start the HID device first") return end
       local ok, err
       if i == 2 then ok, err = hid:type("Hello from the Tab5\n")
       elseif i == 3 then ok, err = hid:macro({ { move = { 120, 0 } }, { delay = 100 }, { move = { 0, 120 } }, { delay = 100 },
@@ -382,74 +626,191 @@ function pages.hid(col)
         for _, h in ipairs(hosts) do if h.selected then sel = h.index end end
         local nxt = #hosts > 0 and ((sel + 1) % #hosts) or -1
         ok, err = hid:select(nxt)
-        s.status = "Host " .. tostring(nxt) .. " of " .. #hosts
+        status(#hosts == 0 and "No bonded hosts yet" or string.format("Host %d of %d", nxt + 1, #hosts))
       end
-      if not ok then s.status = "Failed: " .. tostring(err) end
+      if not ok then status("Failed: " .. tostring(err)) elseif i < 6 then status("Sent") end
       refresh()
-    end }:focus()
-  page_timer = timer.every(1000, function() if page == 4 then refresh() end end)
+    end }
+  list:focus()
+  col.primary = list
+  if hid then set_tick(1000, refresh) end
 end
 
 -- ---- Capture -------------------------------------------------------------------------------------
 
-function pages.capture(col)
-  col:label{ "Capture (btsnoop)", style = "title" }
-  local dev = settings.devmode()
-  col:label{ dev and "Every HCI frame between the Tab5 and its Bluetooth controller goes to a .btsnoop file Wireshark opens."
-             or "Needs developer mode (Settings > Developer).", style = "dim", wrap = true }
-  local info = col:label{ "" }
-  local function refresh()
-    if not dev then return end
-    local ok, c = pcall(ble.capture.status)
-    if ok and c then
-      info:set_text(c.on and string.format("Capturing to %s: %d frames, %d bytes", c.path, c.frames, c.written)
-                    or (c.path ~= "" and string.format("Last: %s (%d frames, %d bytes)", c.path, c.frames, c.written) or "Off"))
+-- On the SD card (Wireshark reads it from there); app data if the card is missing.
+local function capture_dir()
+  for _, d in ipairs({ "sd:/captures", "data:/captures" }) do
+    local ok = pcall(fs.mkdir, d)
+    if ok and fs.exists(d) then return d end
+  end
+  return "data:"
+end
+
+-- Only ask the capture for its status once this app started one: the first
+-- ble.hci call of a run asks the user (developer permission).
+local cap_on = false
+local function cap_status()
+  if not capture_path then return nil end
+  local ok, c = pcall(ble.capture.status)
+  if ok and c then cap_on = c.on end
+  return ok and c or nil
+end
+
+local function toggle_capture()
+  if not settings.devmode() then status("Capture needs developer mode (Settings > Developer)") return end
+  local c = cap_status()
+  if c and c.on then
+    pcall(ble.capture.stop)
+    local c2 = cap_status()
+    status(c2 and string.format("Saved %d frames (Ctrl+O shows it)", c2.frames) or "Capture stopped")
+  else
+    local path = capture_dir() .. "/ble-" .. os.date("%Y%m%d-%H%M%S") .. ".btsnoop"
+    local okc, r, err = pcall(ble.capture.start, path)
+    if okc and r then
+      capture_path, cap_on = path, true
+      status("Capturing every HCI frame…")
+    else
+      status("Capture: " .. tostring(okc and err or r):gsub("^.-:%d+: ", ""))
     end
   end
-  refresh()
-  if dev then
-    col:button{ "Start / stop", key = "Ctrl+B", hint = "Ctrl+B", on_press = function()
-      local ok, c = pcall(ble.capture.status)
-      if ok and c and c.on then ble.capture.stop()
-      else
-        local path = "sd:/capture/ble-" .. os.date("%Y%m%d-%H%M%S") .. ".btsnoop"
-        local r, err = ble.capture.start(path)
-        if not r then s.status = "Capture: " .. tostring(err) end
-      end
-      refresh()
-    end }:focus()
-    page_timer = timer.every(1000, function() if page == 5 then refresh() end end)
+  if page == 5 then rebuild(pages.capture) end
+end
+
+local function show_capture()
+  if not capture_path then status("No capture yet — Ctrl+B starts one") return end
+  -- Files reveals and selects the file; a Files that only opens folders gets the folder.
+  local ok, err = apps.open(capture_path, "com.tab5os.files")
+  if not ok and err ~= "cancelled" then ok, err = apps.open(capture_path:match("^(.*)/[^/]*$"), "com.tab5os.files") end
+  if not ok and err ~= "cancelled" then status("Files: " .. tostring(err)) end
+end
+
+function pages.capture(col)
+  col:label{ "Capture (btsnoop)", style = "title" }
+  local devm = settings.devmode()
+  col:label{ devm and "Every HCI frame between the Tab5 and its Bluetooth controller, to a file Wireshark opens."
+             or "Needs developer mode: Settings > Developer.", style = "dim", wrap = true }
+  if not devm then return end
+  local info = col:label{ "", wrap = true }
+  local last
+  local function refresh()
+    local c = cap_status()
+    local name = capture_path and capture_path:match("[^/]+$")
+    local t
+    if c and c.on then t = string.format("Capturing to %s\n%d frames · %s", name or c.path:match("[^/]+$"), c.frames, size(c.written or 0))
+    elseif name then t = string.format("Last capture: %s\n%d frames · %s", name, c and c.frames or 0, size(c and c.written or 0))
+    else t = "Not capturing. Ctrl+B starts a capture; the system asks first." end
+    if t ~= last then last = t info:set_text(t) end
   end
+  refresh()
+  local c = cap_status()
+  local row = col:row{}
+  local b = row:button{ c and c.on and "Stop capture" or "Start capture", hint = "Ctrl+B", on_press = toggle_capture }
+  if capture_path then row:button{ "Show in Files", hint = "Ctrl+O", on_press = show_capture } end
+  b:focus()
+  col.primary = b
+  if c and c.on then set_tick(1000, refresh) end
 end
 
 -- ---- window ---------------------------------------------------------------------------------------
 
 local builders = { pages.scanner, pages.device, pages.advertise, pages.hid, pages.capture }
 
-local function show(i)
-  page = i
-  s.status = ""
-  rebuild(builders[i])
+-- The list of pages with what each is doing (the pane in a narrow window).
+local function page_hints()
+  local n_adv = (adv.ext and 1 or 0) + (adv.other and 1 or 0) + (demo.srv and 1 or 0)
+  return {
+    scan.on and "scanning…" or (#scan.order > 0 and (#scan.order .. " found") or ""),
+    conn and (peer and (peer.name or peer.addr) or "connected") or "",
+    n_adv > 0 and (n_adv .. " on") or "",
+    hid and "on" or "",
+    cap_on and "capturing" or "",
+  }
 end
 
-win = ui.window{ title = "BLE Explorer",
-  ui.split{ id = "split", ratio = 0.22,
-    ui.list{ id = "pages", items = PAGES, on_select = function(_, i) show(i) end },
-    ui.column{ grow = 1 },
+function show_home()
+  at_home = true
+  set_tick(nil)
+  status("")
+  if detail then detail:delete() end
+  detail = split.right:column{ grow = 1 }
+  detail:label{ "BLE Explorer", style = "title" }
+  local h = page_hints()
+  local items = {}
+  for i, name in ipairs(PAGES) do items[i] = name .. "\t" .. h[i] end
+  local list = detail:list{ grow = 1, items = items, on_activate = function(_, i) show(i, true) end }
+  list:select(page)
+  list:focus()
+end
+
+-- Show page i. focus: move the keyboard into it (else it stays in the sidebar).
+function show(i, focus)
+  page = i
+  at_home = false
+  if i ~= 1 or not (scan.on or scan.done) then status("") end
+  if i ~= 1 then scan_list, scan_btn = nil, nil end
+  if i ~= 2 then dev = {} end
+  rebuild(builders[i])
+  if not compact and not focus then win:find("pages"):focus() end
+end
+
+local function goto_page(i)
+  if not compact then win:find("pages"):select(i) end
+  if page ~= i or at_home then show(i, true) end
+end
+
+local function on_resize(_, w)
+  if w > 0 then win_w = w end
+  local c = w > 0 and w < COMPACT_PX
+  if c == compact then return end
+  compact = c
+  split.left:hide(c)
+  if not c then win:find("pages"):select(page) end
+  show(page, c)
+end
+
+win = ui.window{ title = "BLE Explorer", on_resize = on_resize,
+  ui.split{ id = "split", ratio = 0.2,
+    ui.list{ id = "pages", items = PAGES,
+             on_select = function(_, i) if i ~= page or at_home then show(i) end end,
+             on_activate = function(_, i)
+               if i ~= page then show(i) end
+               if detail and detail.primary then detail.primary:focus() end
+             end },
   },
 }
 split = win:find("split")
-for i, name in ipairs(PAGES) do
-  win:command{ id = "page" .. i, title = "BLE Explorer: " .. name, keys = "Ctrl+" .. i, fn = function()
-    win:find("pages"):select(i)
-    show(i)
-  end }
+
+local function cmd(id, title, keys, fn) win:command{ id = id, title = title, keys = keys, fn = fn } end
+for i, name in ipairs(PAGES) do cmd("page" .. i, "Go to " .. name, "Ctrl+" .. i, function() goto_page(i) end) end
+cmd("scan", "Scan / stop scanning", "Ctrl+R", function() goto_page(1) start_scan("1m") end)
+cmd("scan_long", "Scan 1M + coded PHY (long range)", "Ctrl+L", function() goto_page(1) start_scan("both") end)
+cmd("read", "Read the characteristic", "R", function() read_chr() end)
+cmd("write", "Write the field's value", "W", function() write_chr() end)
+cmd("subscribe", "Subscribe / unsubscribe", "N", function() toggle_sub() end)
+cmd("disconnect", "Disconnect", "Ctrl+D", function() disconnect() end)
+cmd("capture", "Start / stop btsnoop capture", "Ctrl+B", function() goto_page(5) toggle_capture() end)
+cmd("files", "Show capture in Files", "Ctrl+O", show_capture)
+win:command{ id = "back", title = "Back", keys = "Esc", hidden = true, fn = function()
+  if compact and not at_home then show_home()
+  elseif not compact then win:find("pages"):focus() end
+end }
+
+-- Nothing runs while frozen: the live scan and page timers stop, and resume on screen.
+function on_suspend()
+  if scan.on then stop_scan() end
+  if tick then timer.cancel(tick) tick = nil end
+end
+function on_resume()
+  if tick_fn and not tick then tick = timer.every(tick_fn[1], tick_fn[2]) end
+  if page == 1 and not at_home then flush() end
 end
 
 -- ---- self-check (≤ 1 min; needs no peer) -------------------------------------------------------
 
 local function selfcheck()
   local sc = require("tb.selfcheck").new()
+  stop_scan(true)                     -- one scan at a time: the self-check scans itself
   local was_on = settings.ble().on
   local ok, err = ensure_on()
   sc:check("ble_on", ok, ok and "" or tostring(err))
@@ -577,7 +938,6 @@ local function selfcheck()
   show(page)
   return sc:done()
 end
-
 function on_command(id)
   if id == "selfcheck" then selfcheck()
   elseif id == "demo_on" then
