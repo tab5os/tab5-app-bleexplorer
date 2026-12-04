@@ -127,7 +127,7 @@ local last_items = ""
 local scan_list, scan_btn     -- the Scanner page's list and Scan button, while shown
 
 local function scan_label()
-  if scan_btn and not scan_btn._dead then scan_btn:set_text(scan.on and "Stop" or "Scan") end
+  if scan_btn and not scan_btn._dead then scan_btn:set_text(scan.on and (ui.icon.stop .. "  Stop") or (ui.icon.search .. "  Scan")) end
 end
 
 local function kind_of(r)
@@ -158,8 +158,8 @@ local function scan_items()
   -- No rows: the list's empty-state text says why (not a fake, selectable row).
   if q ~= "" and #scan.order > 0 then scan_empty = "Nothing matches \"" .. scan_filter .. "\""
   elseif scan.on then scan_empty = "No devices found yet — scanning…"
-  elseif scan.done then scan_empty = "No advertisers found. Ctrl+R scans again."
-  else scan_empty = "No scan yet. Press Ctrl+R to scan." end
+  elseif scan.done then scan_empty = "No devices"
+  else scan_empty = "Not scanned" end
   return items
 end
 
@@ -169,7 +169,7 @@ local function scan_status()
   local n = #scan.order
   if scan.on and n == 0 then return "Scanning…" end
   return string.format("%s%d found (%d extended)%s", scan.on and "Scanning… " or "", n, ext,
-                       (scan.on or compact) and "" or " · Enter connects")
+                       "")
 end
 
 local function flush()
@@ -205,7 +205,7 @@ end
 
 local function start_scan(phy)
   if scan.on then stop_scan() status(scan_status()) return end
-  if conn then status("Disconnect first (Ctrl+D): the radio can't scan while connected") return end
+  if conn then status("Disconnect before scanning") return end
   local ok, err = ensure_on()
   if not ok then status("Bluetooth: " .. tostring(err)) return end
   scan.by, scan.order, scan.done, scan.phy = {}, {}, false, phy or "1m"
@@ -269,11 +269,10 @@ function pages.scanner(col)
   scan_list._empty = scan_empty
   last_items = table.concat(first, "\n")
   local row = col:row{}
-  scan_btn = row:button{ scan.on and "Stop" or "Scan", hint = "Ctrl+R", on_press = function() start_scan("1m") end }
-  row:button{ "Long range scan", hint = "Ctrl+L", on_press = function() start_scan("both") end }
+  scan_btn = row:button{ scan.on and (ui.icon.stop .. "  Stop") or (ui.icon.search .. "  Scan"), hint = "Ctrl+R", on_press = function() start_scan("1m") end }
+  row:button{ ui.icon.broadcast .. "  Long range", hint = "Ctrl+L", on_press = function() start_scan("both") end }
   if scan.on or scan.done then status(scan_status()) end
-  scan_list:focus()
-  col.primary = scan_list
+  col.primary = scan_list            -- show(i, true) / Enter in the sidebar moves focus here
 end
 
 -- ---- Device (GATT browser) -------------------------------------------------------------------
@@ -340,7 +339,7 @@ local function write_chr()
   if not chr then return end
   local text = dev.field and not dev.field._dead and dev.field:text() or ""
   if text == "" then
-    status("Type a value (hex like 01ff, or text), then W")
+    status("Enter hex (e.g. 01ff) or text")
     if dev.field then dev.field:focus() end
     return
   end
@@ -431,7 +430,7 @@ function pages.device(col)
     if not compact then row:button{ "Read", hint = "Enter", on_press = read_chr } end
     row:button{ "Write", hint = "W", on_press = write_chr }
     row:button{ "Subscribe", hint = "N", on_press = toggle_sub }
-    if not compact then row:button{ "Disconnect", hint = "Ctrl+D", on_press = disconnect } end
+    if not compact then row:button{ ui.icon.unlink, hint = "Ctrl+D", on_press = disconnect } end
   end
   dev.list:focus()
   col.primary = dev.list
@@ -585,7 +584,7 @@ function pages.hid(col)
   local last
   local function refresh()
     local t
-    if not hid then t = "Off — Enter on the first line starts it"
+    if not hid then t = "Off"
     else
       local h = hid:status()
       t = string.format("%s%s · host %s · %d reports · %d dropped · %d bonded",
@@ -663,7 +662,7 @@ local function toggle_capture()
   if c and c.on then
     pcall(ble.capture.stop)
     local c2 = cap_status()
-    status(c2 and string.format("Saved %d frames (Ctrl+O shows it)", c2.frames) or "Capture stopped")
+    status(c2 and string.format("Saved %d frames", c2.frames) or "Capture stopped")
   else
     local path = capture_dir() .. "/ble-" .. os.date("%Y%m%d-%H%M%S") .. ".btsnoop"
     local okc, r, err = pcall(ble.capture.start, path)
@@ -678,7 +677,7 @@ local function toggle_capture()
 end
 
 local function show_capture()
-  if not capture_path then status("No capture yet — Ctrl+B starts one") return end
+  if not capture_path then status("No capture yet") return end
   -- Files reveals and selects the file; a Files that only opens folders gets the folder.
   local ok, err = apps.open(capture_path, "com.tab5os.files")
   if not ok and err ~= "cancelled" then ok, err = apps.open(capture_path:match("^(.*)/[^/]*$"), "com.tab5os.files") end
@@ -699,7 +698,7 @@ function pages.capture(col)
     local t
     if c and c.on then t = string.format("Capturing to %s\n%d frames · %s", name or c.path:match("[^/]+$"), c.frames, size(c.written or 0))
     elseif name then t = string.format("Last capture: %s\n%d frames · %s", name, c and c.frames or 0, size(c and c.written or 0))
-    else t = "Not capturing. Ctrl+B starts a capture; the system asks first." end
+    else t = "Not capturing" end
     if t ~= last then last = t info:set_text(t) end
   end
   refresh()
@@ -751,7 +750,8 @@ function show(i, focus)
   if i ~= 1 then scan_list, scan_btn = nil, nil end
   if i ~= 2 then dev = {} end
   rebuild(builders[i])
-  if not compact and not focus then win:find("pages"):focus() end
+  if not compact and not focus then win:find("pages"):focus()
+  elseif focus and detail and detail.primary then detail.primary:focus() end
 end
 
 local function goto_page(i)
